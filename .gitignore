@@ -1,0 +1,9 @@
+build/
+build_ps4/
+obj/
+*.pkg
+*.oelf
+*.elf
+*.o
+*.a
+*.log
