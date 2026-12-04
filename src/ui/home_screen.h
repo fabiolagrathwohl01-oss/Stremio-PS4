@@ -7,6 +7,7 @@
 // Focus zones (focus_row_): -3 top menu, -2 hero, -1 tab bar, >= 0 a row.
 #pragma once
 
+#include "../core/rotten.h"
 #include "../core/tmdb.h"
 #include "card.h"
 #include "screen.h"
@@ -24,9 +25,10 @@ public:
 	void draw(Renderer &r) override;
 
 private:
-	// "Because you watched" fetch round, shared across its async steps
-	// (resolve tt-ids, then fetch recommendations): a rebuild bumps
-	// details_gen_, which drops the whole round at any step.
+	// "Because you watched" / "Escolhido para você" fetch round, shared
+	// across its async steps (resolve tt-ids, then fetch
+	// recommendations): a rebuild bumps details_gen_, which drops the
+	// whole round at any step.
 	struct BecauseFetch {
 		int gen = 0;
 		std::map<int, std::pair<std::string, int>> resolved; // candidate index -> ("movie"/"tv", tmdb id)
@@ -38,7 +40,10 @@ private:
 	void rebuild_rows();
 	void fetch_week_row(); // "Esta semana": tv/airing_today, once per rebuild
 	void fetch_because_row(); // "Porque você assistiu": recommendations for library titles
+	void fetch_rotten_rows(); // "Rotten Tomatoes: Populares" + "Certified Fresh" (RT + TMDB match)
 	void fetch_because_recs(const std::shared_ptr<BecauseFetch> &state);
+	void fetch_chosen_row(); // "Escolhido para você": recommendations for liked titles
+	void fetch_chosen_recs(const std::shared_ptr<BecauseFetch> &state);
 	// Insert (or replace, when a row with the same title is already there)
 	// an async row after `anchor`; `first_if_no_anchor` puts it first
 	// instead of last when the anchor is gone. Keeps the focus on the
@@ -72,7 +77,7 @@ private:
 	int focus_row_ = -1; // -3 menu, -2 hero, -1 tab bar, >= 0 index into rows_
 	bool user_moved_ = false;
 	float content_scroll_ = 0;
-	int seen_library_rev_ = -1, seen_board_rev_ = -1, seen_notifications_rev_ = -1;
+	int seen_library_rev_ = -1, seen_board_rev_ = -1, seen_notifications_rev_ = -1, seen_likes_rev_ = -1;
 
 	// Top menu: Home, Search, My list, Downloads, Calendar, Settings,
 	// "What to watch today?", profile. 0..5 are menu items, 6 is the
@@ -94,10 +99,10 @@ private:
 	int details_gen_ = 0; // bumped on rebuild: stale answers are dropped
 
 	// Expanded poster card: the selected action (0 Play, 1 Info,
-	// 2 + My list, 3 Watched, 4 Hide, 5 Trailer, 6 More "…") of the
-	// focused poster card. The panel opens ONLY when the user presses X
-	// on the focused poster (its "…" corner button) — never on focus
-	// alone — and closes with O.
+	// 2 + My list, 3 Watched, 4 Hide, 5 Trailer, 6 More "…", 7 Curtir,
+	// 8 Não curtir) of the focused poster card. The panel opens ONLY
+	// when the user presses X on the focused poster (its "…" corner
+	// button) — never on focus alone — and closes with O.
 	int expanded_action_ = 0;
 	bool expanded_open_ = false;
 

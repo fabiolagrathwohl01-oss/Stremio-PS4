@@ -106,22 +106,49 @@ std::string meta_line(const MetaItem &m, const std::string &type) {
 } // namespace
 
 float DetailsScreen::lists_top() const {
-	// "Episodes" / "Streams" titles: below the buttons, plus the cast row
-	// and the "Anteriormente..." block when they are showing.
-	if (cast_.empty() && season_overview_.empty()) return S(560);
+	// "Episodes" / "Streams" titles: below the buttons, plus the cast row,
+	// the "Anteriormente..." block and the "Onde assistir (BR)" block
+	// when they are showing.
+	if (cast_.empty() && season_overview_.empty() && watch_lines().empty()) return S(560);
 	float top = extras_top() + S(15);
 	if (!cast_.empty()) top += cast_block_h();
 	if (!season_overview_.empty()) top += recap_block_h();
+	top += watch_block_h();
 	return top;
+}
+
+std::vector<std::string> DetailsScreen::watch_lines() const {
+	auto join = [](const std::vector<std::string> &names) {
+		std::string out;
+		for (const std::string &n : names) {
+			if (!out.empty()) out += ", ";
+			out += n;
+		}
+		return out;
+	};
+	std::vector<std::string> lines;
+	if (!watch_flatrate_.empty()) lines.push_back("Streaming: " + join(watch_flatrate_));
+	if (!watch_buy_.empty()) lines.push_back("Comprar: " + join(watch_buy_));
+	if (!watch_rent_.empty()) lines.push_back("Alugar: " + join(watch_rent_));
+	return lines;
+}
+
+float DetailsScreen::watch_block_h() const {
+	// Heading (S(26) offset) + one S(26) line per group starting at
+	// S(56) + the attribution line + S(30) of breathing room.
+	const size_t n = watch_lines().size();
+	if (n == 0) return 0;
+	return S(56) + (float)n * S(26) + S(30);
 }
 
 float DetailsScreen::list_y() const { return lists_top() + S(30); }
 float DetailsScreen::list_h() const { return H - S(90) - list_y(); }
 
 int DetailsScreen::episode_rows() const {
-	// Series get the "mark whole series as watched" row at the top (row 0);
-	// the videos follow it.
-	return (int)meta_.videos.size() + (target_.type == "series" ? 1 : 0);
+	// Series get the "mark whole series as watched" row at the top (row 0)
+	// and the "Episódio aleatório ótimo" row at the bottom (last row);
+	// the videos sit between them.
+	return (int)meta_.videos.size() + (target_.type == "series" ? 2 : 0);
 }
 
 bool DetailsScreen::all_episodes_watched() const {
@@ -280,6 +307,8 @@ void DetailsScreen::request_extras() {
 }
 
 void DetailsScreen::fetch_cast_and_season() {
+	fetch_watch_providers(); // same TMDB id, same "no id = nothing" rule
+	fetch_episode_ratings(); // same TMDB id, series only, same rule
 	std::weak_ptr<int> alive = alive_;
 	tmdb().fetch_credits(target_.type, target_.tmdb_id,
 			[this, alive](bool ok, const std::vector<TmdbCastMember> &cast, const std::string &) {
@@ -297,6 +326,89 @@ void DetailsScreen::fetch_cast_and_season() {
 				if (alive2.expired() || !ok) return;
 				// Empty overview draws nothing.
 				season_overview_ = season.overview;
+			});
+}
+
+// One TMDB season call per distinct season in the loaded episode list
+// (specials are season 0 and fetch like any other). A failed season
+// leaves its episodes without a rating — the rows simply show none.
+void DetailsScreen::fetch_episode_ratings() {
+	if (episode_ratings_requested_ || target_.type != "series" || target_.tmdb_id <= 0) return;
+	episode_ratings_requested_ = true;
+	std::vector<int> seasons;
+	for (const Video &v : meta_.videos) {
+		if (std::find(seasons.begin(), seasons.end(), v.season) == seasons.end()) seasons.push_back(v.season);
+	}
+	for (int season : seasons) {
+		episode_ratings_pending_++;
+		std::weak_ptr<int> alive = alive_;
+		tmdb().fetch_season_episodes(target_.tmdb_id, season,
+				[this, alive, season](bool ok, const std::vector<TmdbEpisode> &eps, const std::string &) {
+					episode_ratings_pending_--;
+					if (alive.expired() || !ok) return;
+					for (const TmdbEpisode &ep : eps) episode_ratings_[{ season, ep.episode }] = ep;
+				});
+	}
+}
+
+std::string DetailsScreen::episode_rating_text(const Video &v) const {
+	const auto it = episode_ratings_.find({ v.season, v.episode });
+	if (it == episode_ratings_.end() || it->second.vote_count <= 0) return "";
+	char buf[32];
+	snprintf(buf, sizeof(buf), "\xE2\x98\x85 %.1f (%d voto%s)", it->second.vote_average, it->second.vote_count,
+			it->second.vote_count == 1 ? "" : "s");
+	return buf;
+}
+
+void DetailsScreen::play_best_unwatched_episode() {
+	if (!episode_ratings_ready()) {
+		toast_.show(episode_ratings_requested_ ? "Carregando avaliações TMDB\xE2\x80\xA6"
+											   : "Sem avaliações TMDB para esta série");
+		return;
+	}
+	// Highest TMDB rating among the unwatched episodes with at least
+	// 5 votes; ties go to the episode with more votes. Watched state
+	// is the existing one (watched_episodes.txt) — nothing new is read.
+	const Video *best = nullptr;
+	double best_rating = 0;
+	int best_votes = 0;
+	for (const Video &v : meta_.videos) {
+		if (stremio().is_episode_watched(target_.meta_id, v.id)) continue;
+		const auto it = episode_ratings_.find({ v.season, v.episode });
+		if (it == episode_ratings_.end() || it->second.vote_count < 5) continue;
+		if (!best || it->second.vote_average > best_rating ||
+				(it->second.vote_average == best_rating && it->second.vote_count > best_votes)) {
+			best = &v;
+			best_rating = it->second.vote_average;
+			best_votes = it->second.vote_count;
+		}
+	}
+	if (!best) {
+		toast_.show("Nenhum episódio não assistido com avaliação", true);
+		return;
+	}
+	// Play it through the existing episode path: move the selection to
+	// it, load its streams, and autoplay the best ranked stream once
+	// they land — the same auto_play_ path the hero Play button uses.
+	for (size_t i = 0; i < meta_.videos.size(); i++) {
+		if (meta_.videos[i].id == best->id) episodes_list_.selected = (int)i + 1;
+	}
+	auto_play_ = true;
+	load_streams(best->id);
+	column_ = 1;
+}
+
+void DetailsScreen::fetch_watch_providers() {
+	if (watch_requested_) return;
+	watch_requested_ = true;
+	if (target_.tmdb_id <= 0) return;
+	std::weak_ptr<int> alive = alive_;
+	tmdb().fetch_watch_providers(target_.type, target_.tmdb_id,
+			[this, alive](bool ok, const TmdbWatchProviders &providers, const std::string &) {
+				if (alive.expired() || !ok) return; // failure / no BR entry: show nothing
+				watch_flatrate_ = providers.flatrate;
+				watch_buy_ = providers.buy;
+				watch_rent_ = providers.rent;
 			});
 }
 
@@ -618,6 +730,10 @@ void DetailsScreen::update(double dt, uint32_t pressed) {
 						stremio().mark_series_watched(target_.meta_id, ids);
 						toast_.show("Series marked as watched");
 					}
+				} else if (target_.type == "series" && episodes_list_.selected == episode_rows() - 1) {
+					// Last row: "Episódio aleatório ótimo" — the
+					// highest-rated unwatched episode (TMDB, 5+ votes).
+					play_best_unwatched_episode();
 				} else {
 					const int vi = episodes_list_.selected - (target_.type == "series" ? 1 : 0);
 					const std::string id = meta_.videos[vi].id;
@@ -849,7 +965,8 @@ void DetailsScreen::draw(Renderer &r) {
 				r.text(fonts_.small, name, MARGIN + (float)i * cell + (cell - fonts_.small.measure(name)) / 2,
 						circle_y + dia + S(20), theme::BASE_CONTENT);
 				const std::string character = fonts_.small.ellipsize(clean(m.character), cell);
-				r.text(fonts_.small, character, MARGIN + (float)i * cell + (cell - fonts_.small.measure(character)) / 2,
+				r.text(fonts_.small, character,
+						MARGIN + (float)i * cell + (cell - fonts_.small.measure(character)) / 2,
 						circle_y + dia + S(40), theme::BASE_CONTENT_MUTED);
 			}
 			y += cast_block_h();
@@ -863,13 +980,31 @@ void DetailsScreen::draw(Renderer &r) {
 			}
 			y += recap_block_h();
 		}
+		// "Onde assistir (BR)": provider names from TMDB (JustWatch data),
+		// one line per group; nothing at all when TMDB has no BR entry.
+		// Text names only — no provider logos are fetched.
+		const std::vector<std::string> watch = watch_lines();
+		if (!watch.empty()) {
+			r.text(fonts_.section, "Onde assistir (BR)", MARGIN, y + S(26), theme::BASE_CONTENT);
+			for (size_t i = 0; i < watch.size(); i++) {
+				r.text(fonts_.body, fonts_.body.ellipsize(watch[i], W - 2 * MARGIN), MARGIN,
+						y + S(56) + (float)i * S(26), theme::BASE_CONTENT_MUTED);
+			}
+			r.text(fonts_.small, "Dados: JustWatch via TMDB", MARGIN, y + S(56) + (float)watch.size() * S(26),
+					theme::BASE_CONTENT_MUTED);
+			y += watch_block_h();
+		}
 	}
 
 	const bool has_episodes = has_meta_ && meta_.videos.size() > 1;
 	float streams_x = MARGIN;
 	if (has_episodes) {
 		const float ew = S(560);
-		r.text(fonts_.section, "Episodes", MARGIN, lists_top(), theme::BASE_CONTENT);
+		// The ratings come from TMDB: name the source in the section
+		// title once the first season has answered, so no score stands
+		// without its source.
+		r.text(fonts_.section, episode_ratings_.empty() ? "Episodes" : "Episodes \xC2\xB7 avaliações TMDB", MARGIN,
+				lists_top(), theme::BASE_CONTENT);
 		std::vector<ListRow> rows;
 		int active = -1;
 		if (target_.type == "series") {
@@ -880,8 +1015,19 @@ void DetailsScreen::draw(Renderer &r) {
 		}
 		for (size_t i = 0; i < meta_.videos.size(); i++) {
 			const bool watched = stremio().is_episode_watched(target_.meta_id, meta_.videos[i].id);
-			rows.push_back({ (watched ? "\xE2\x9C\x93 " : "") + clean(MetaItem::video_label(meta_.videos[i])) });
+			ListRow row{ (watched ? "\xE2\x9C\x93 " : "") + clean(MetaItem::video_label(meta_.videos[i])) };
+			// TMDB rating at the right end of the row ("" = TMDB has no
+			// votes for this episode); the ✓ tick is still the existing
+			// per-episode watched state (watched_episodes.txt).
+			row.note = episode_rating_text(meta_.videos[i]);
+			rows.push_back(row);
 			if (meta_.videos[i].id == video_id_) active = (int)i + (target_.type == "series" ? 1 : 0);
+		}
+		if (target_.type == "series") {
+			// Last row: the highest-rated unwatched episode (TMDB, 5+
+			// votes), played through the existing episode path.
+			rows.push_back({ "\xE2\x98\x85 Episódio aleatório ótimo",
+					"O melhor episódio não assistido (TMDB, 5+ votos)" });
 		}
 		draw_list(r, episodes_list_, rows, active, MARGIN, list_y(), ew, list_h());
 		streams_x = MARGIN + ew + S(48);

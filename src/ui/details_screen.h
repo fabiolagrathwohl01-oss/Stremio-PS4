@@ -8,8 +8,10 @@
 #include "components.h"
 #include "screen.h"
 
+#include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 class DetailsScreen : public Screen {
@@ -34,6 +36,25 @@ private:
 	void resolve_tmdb(); // TMDB title: external_ids -> IMDb id -> add-on meta + streams
 	void request_extras(); // cast + previous-season recap, once the TMDB id is known
 	void fetch_cast_and_season(); // fetch_credits + (series) fetch_season, tmdb_id already known
+	// Episode ratings (TMDB, series only): one fetch_season_episodes
+	// per distinct season in meta_.videos, once the TMDB id is known.
+	// Results land in episode_ratings_ keyed by (season, episode).
+	void fetch_episode_ratings();
+	// "★ 8.4 (123 votos)" for an episode from its TMDB rating, or ""
+	// when TMDB has no votes for it — never a placeholder score.
+	std::string episode_rating_text(const Video &v) const;
+	// All season fetches answered (or none were needed).
+	bool episode_ratings_ready() const { return episode_ratings_requested_ && episode_ratings_pending_ == 0; }
+	// Highest-rated UNWATCHED episode with >= 5 TMDB votes, played
+	// through the existing episode path (streams, then autoplay);
+	// honest toast when none qualifies.
+	void play_best_unwatched_episode();
+	void fetch_watch_providers(); // fetch_watch_providers, tmdb_id already known
+	// "Onde assistir (BR)" lines, flatrate then buy then rent, one line
+	// per non-empty group ("Streaming: Netflix, Prime Video", ...).
+	// Empty = nothing to show (no BR entry, or the fetch failed).
+	std::vector<std::string> watch_lines() const;
+	float watch_block_h() const; // 0 when watch_lines() is empty
 	void load_streams(const std::string &video_id);
 	void play(const StreamItem &stream, const std::vector<StreamItem> &fallbacks = {});
 	void play_first(); // Smart autoplay: the best ranked stream, not the first playable one
@@ -43,11 +64,13 @@ private:
 	// "✓ Downloaded" / "Download failed").
 	std::string download_label() const;
 	// Episodes column rows: the videos plus, for series, the "mark whole
-	// series as watched" row at the top (row 0).
+	// series as watched" row at the top (row 0) and the "Episódio
+	// aleatório ótimo" row at the bottom (last row).
 	int episode_rows() const;
 	bool all_episodes_watched() const;
 	// Lists geometry: the lists start below the buttons, plus the cast
-	// row and the "Anteriormente..." block when they are showing.
+	// row, the "Anteriormente..." block and the "Onde assistir (BR)"
+	// block when they are showing.
 	float lists_top() const;
 	float list_y() const;
 	float list_h() const;
@@ -113,6 +136,18 @@ private:
 	std::vector<TmdbCastMember> cast_;
 	std::string season_overview_;
 	bool extras_requested_ = false; // cast/season fetch started at most once
+	// Per-episode TMDB ratings (series only): (season, episode) ->
+	// TMDB episode (rating, vote count, still path). Filled by
+	// fetch_episode_ratings(); empty until the first season answers.
+	// Watched state is NOT duplicated here — the ✓ tick still reads
+	// stremio().is_episode_watched() (watched_episodes.txt).
+	std::map<std::pair<int, int>, TmdbEpisode> episode_ratings_;
+	bool episode_ratings_requested_ = false; // season fetches started at most once
+	int episode_ratings_pending_ = 0;        // season fetches still in flight
+	// "Onde assistir (BR)" (TMDB watch/providers, BR only): provider
+	// names, flatrate then buy then rent; all empty = draw nothing.
+	std::vector<std::string> watch_flatrate_, watch_buy_, watch_rent_;
+	bool watch_requested_ = false; // providers fetch started at most once
 	// Trailer (TMDB/YouTube): the direct mp4 URL for this title, resolved
 	// fresh on the first press and reused while this screen is open.
 	bool trailer_loading_ = false;

@@ -1,9 +1,11 @@
 // Full-screen video player. Controls: Cross play/pause, Left/Right seek 10 s
 // (presses add up), Up opens the player menu (subtitles, audio, episodes for
-// series, and playback: speed, sleep timer, next episode), Down shows the
-// controls, Triangle cycles the aspect ratio (Fit, Fill, Stretch, 16:9, 4:3,
-// 21:9), Circle back. Watch progress is reported to Stremio (stremio-core's
-// player rules) so it resumes everywhere.
+// series, and playback: speed, sleep timer, subtitle sync, next episode,
+// fixed 85 s skip-intro), Down shows the controls, Triangle cycles the aspect
+// ratio (Fit, Fill, Stretch, 16:9, 4:3, 21:9), Circle back. Watch progress is
+// reported to Stremio (stremio-core's player rules) so it resumes everywhere.
+// When a series episode ends, an "Up next" card offers the following episode
+// instead of leaving at once (its TMDB rating when known, never invented).
 //
 // Subtitles come from the video itself (embedded tracks, drawn by the
 // backend's cues) or from subtitle add-ons (SRT/VTT, parsed here). The
@@ -69,10 +71,11 @@ private:
 
 	// Player menu columns (visible positions): 0 subtitles, 1 audio,
 	// 2 episodes (series with episodes only), then playback (speed, sleep
-	// timer, next episode). L1 / R1 switches the subtitle language tab
-	// while on the subtitles column and moves between columns elsewhere;
-	// Left / Right moves between columns, except on the playback column's
-	// Speed / Sleep timer rows, where they change the value instead.
+	// timer, subtitle sync, next episode, fixed 85 s skip-intro). L1 / R1
+	// switches the subtitle language tab while on the subtitles column and
+	// moves between columns elsewhere; Left / Right moves between columns,
+	// except on the playback column's Speed / Sleep timer / Subtitle sync
+	// rows, where they change the value instead.
 	bool has_episodes() const;
 	int episodes_column() const; // -1 when there is no episodes column
 	int playback_column() const;
@@ -84,6 +87,23 @@ private:
 	void cycle_speed(int step);
 	void cycle_sleep(int step);
 	void apply_sleep(); // (re)starts the countdown from sleep_idx_
+	// Subtitle sync offset: steps of 0.25 s, -2 s..+2 s; + = subtitles later.
+	void cycle_sub_offset(int step);
+	double sub_offset() const { return sub_offset_steps_ * 0.25; }
+	// "Pular abertura": a fixed +85 s seek (NOT detected), clamped to the
+	// duration when known; closes the menu so the jump is visible.
+	void skip_intro();
+	int playback_row_next() const; // 3 when a next episode exists, else -1
+	int playback_row_skip() const; // 4 with a next episode, else 3
+	// "Up next" card, shown when a series episode ends: Play starts the
+	// next episode through load_video, Close leaves the player.
+	void show_up_next();
+	void update_up_next(uint32_t pressed);
+	void draw_up_next(Renderer &r);
+	// The next episode's TMDB vote_average for the card, when the TMDB id
+	// is known or resolvable; up_next_rating_ stays -1 otherwise and the
+	// card shows the title with no score (never an invented rating).
+	void fetch_up_next_rating();
 	// Loads another episode of this series the same way DetailsScreen
 	// plays one: request its streams, take the first of autoplay_order,
 	// and open a new PlayerScreen for it (this player is popped first).
@@ -139,4 +159,13 @@ private:
 	double sleep_remaining_ = -1; // seconds left on a timed sleep timer, -1 = none
 	bool sleep_end_of_episode_ = false; // "End of episode": exit at ENDED, no next episode
 	bool loading_next_ = false; // a next-episode / episode stream request is running
+	// Subtitle sync offset (session only, not persisted): steps of 0.25 s,
+	// -8..+8 (-2 s..+2 s); + = subtitles shown later.
+	int sub_offset_steps_ = 0;
+
+	// "Up next" card (series episodes only, shown at ENDED).
+	bool up_next_ = false;
+	Video up_next_video_;
+	double up_next_rating_ = -1; // TMDB vote_average of the next episode, -1 = unknown
+	int up_next_selected_ = 0; // 0 Play, 1 Close
 };

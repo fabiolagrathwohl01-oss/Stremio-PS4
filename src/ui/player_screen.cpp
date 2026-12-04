@@ -3,6 +3,7 @@
 #include "../core/charset.h"
 #include "../core/languages.h"
 #include "../core/stremio.h"
+#include "../core/tmdb.h"
 #include "../net/http.h"
 #include "../net/urls.h"
 #include "../platform/platform.h"
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <map>
 
 namespace {
@@ -322,7 +324,7 @@ int PlayerScreen::menu_count(int column) const {
 	if (column == 0) return (int)sub_rows_.size();
 	if (column == 1) return (int)audio_tracks_.size();
 	if (column == episodes_column()) return (int)args_.meta.videos.size();
-	if (column == playback_column()) return next_video() ? 3 : 2; // Speed, Sleep timer, Next episode
+	if (column == playback_column()) return next_video() ? 5 : 4; // Speed, Sleep timer, Subtitle sync, Next episode, Skip intro
 	return 0;
 }
 
@@ -348,6 +350,23 @@ void PlayerScreen::cycle_speed(int step) {
 	speed_idx_ = (speed_idx_ + step % SPEED_COUNT + SPEED_COUNT) % SPEED_COUNT;
 	player_->set_speed(SPEEDS[speed_idx_]);
 }
+
+void PlayerScreen::cycle_sub_offset(int step) {
+	sub_offset_steps_ = std::clamp(sub_offset_steps_ + step, -8, 8); // -2 s..+2 s in 0.25 s steps
+	player_->set_subtitle_offset(sub_offset()); // embedded tracks (FFmpeg backend; no-op elsewhere)
+}
+
+void PlayerScreen::skip_intro() {
+	// A fixed +85 s jump, NOT detected: queue_seek clamps to the duration
+	// when it is known, and to 0 at the start.
+	queue_seek(85.0);
+	menu_open_ = false;
+	toast_.show("Pular abertura: +85s (fixo)");
+}
+
+int PlayerScreen::playback_row_next() const { return next_video() ? 3 : -1; }
+
+int PlayerScreen::playback_row_skip() const { return next_video() ? 4 : 3; }
 
 void PlayerScreen::apply_sleep() {
 	sleep_end_of_episode_ = SLEEP_OPTIONS[sleep_idx_].minutes < 0;
@@ -400,6 +419,96 @@ void PlayerScreen::load_video(const Video &video, const char *loading_toast) {
 				exit(); // pops this player (and stops its session) first
 				nav_.push(std::unique_ptr<Screen>(new PlayerScreen(fonts_, nav_, args)));
 			});
+}
+
+// --- "Up next" card (series episodes only) -------------------------------------------
+
+void PlayerScreen::show_up_next() {
+	const Video *next = next_video();
+	if (!next) return;
+	up_next_video_ = *next;
+	up_next_rating_ = -1; // unknown until the TMDB season reply lands, if it does
+	up_next_selected_ = 0;
+	up_next_ = true;
+	menu_open_ = false; // the card owns the screen now, not the menu
+	// The finished episode counts as fully watched, as on the old exit path.
+	const int64_t d = (int64_t)(player_->duration() * 1000);
+	stremio().player_time_changed(d, d);
+	fetch_up_next_rating();
+}
+
+void PlayerScreen::update_up_next(uint32_t pressed) {
+	if (pressed & platform::BUTTON_LEFT) up_next_selected_ = 0;
+	if (pressed & platform::BUTTON_RIGHT) up_next_selected_ = 1;
+	if (pressed & platform::BUTTON_ACCEPT) {
+		if (up_next_selected_ == 0) load_video(up_next_video_, "Loading next episode\xE2\x80\xA6");
+		else exit();
+		return;
+	}
+	if (pressed & platform::BUTTON_BACK) exit();
+}
+
+void PlayerScreen::fetch_up_next_rating() {
+	// TMDB's season response lists every episode with its own vote_average
+	// (TmdbSeason::episode_ratings); the card shows the score only when
+	// that lookup succeeds — no score is shown, and none invented, otherwise.
+	std::weak_ptr<int> alive = alive_;
+	const Video next = up_next_video_; // copy: the card may close before the reply
+	auto fetch_season = [this, alive, next](int tmdb_id) {
+		if (tmdb_id <= 0) return;
+		tmdb().fetch_season(tmdb_id, next.season, [this, alive, next](bool ok, const TmdbSeason &s, const std::string &) {
+			if (alive.expired() || !up_next_ || up_next_video_.id != next.id) return;
+			if (!ok) return;
+			const auto it = s.episode_ratings.find(next.episode);
+			if (it != s.episode_ratings.end()) up_next_rating_ = it->second;
+		});
+	};
+	const std::string &mid = args_.meta_id;
+	if (mid.rfind("tmdb:", 0) == 0) {
+		fetch_season(std::atoi(mid.c_str() + 5));
+		return;
+	}
+	if (mid.rfind("tt", 0) == 0) {
+		// Cinemeta title: resolve the TMDB id first (same /find path the
+		// trailer button uses); a miss leaves the card without a score.
+		tmdb().fetch_tmdb_id("tv", mid, [fetch_season](bool ok, int id, const std::string &) {
+			if (ok) fetch_season(id);
+		});
+	}
+}
+
+void PlayerScreen::draw_up_next(Renderer &r) {
+	const float cw = S(860), ch = S(400);
+	const float x = (W - cw) / 2, y = (H - ch) / 2;
+	r.rounded_rect(x, y, cw, ch, theme::radius_field(), theme::BASE_200.with_alpha(0.98f));
+	float ty = y + S(72);
+	r.text(fonts_.page_header, "Up next", x + S(48), ty, theme::BASE_CONTENT);
+	ty += S(84);
+	const std::string label = MetaItem::video_label(up_next_video_);
+	r.text(fonts_.card_title, fonts_.card_title.ellipsize(label, cw - S(96)), x + S(48), ty, theme::BASE_CONTENT);
+	ty += S(52);
+	if (up_next_rating_ > 0) {
+		char rating_buf[32];
+		snprintf(rating_buf, sizeof(rating_buf), "\xE2\x98\x85 %.1f \xC2\xB7 TMDB", up_next_rating_);
+		r.text(fonts_.body, rating_buf, x + S(48), ty, theme::BASE_CONTENT_MUTED);
+	}
+	// Play / Close, side by side at the bottom of the card.
+	const float bw = S(240), bh = S(72), gap = S(24);
+	const float by = y + ch - S(48) - bh;
+	const float bx = x + (cw - (2 * bw + gap)) / 2;
+	const char *buttons[2] = { "\xE2\x96\xB6 Play", "Close" };
+	for (int i = 0; i < 2; i++) {
+		const float button_x = bx + i * (bw + gap);
+		const bool focused = up_next_selected_ == i;
+		r.rounded_rect(button_x, by, bw, bh, theme::radius_field(),
+				focused ? theme::PRIMARY : theme::BASE_100);
+		Font &f = fonts_.card_title;
+		const std::string text = buttons[i];
+		r.text(f, text, button_x + (bw - f.measure(text)) / 2, by + bh / 2 + S(9), theme::BASE_CONTENT);
+	}
+	const std::vector<ui::Hint> hints = { { "\xE2\x97\x80 \xE2\x96\xB6", "Choose" }, { "\xC3\x97", "Select" },
+		{ "\xE2\x97\x8B", "Close" } };
+	ui::hints(r, fonts_.small, hints, x + S(48), y + ch - S(150));
 }
 
 void PlayerScreen::choose_subtitle(const SubtitleOption &option, bool remember) {
@@ -497,13 +606,14 @@ void PlayerScreen::update_menu(uint32_t pressed) {
 	if (pressed & platform::BUTTON_UP) col_before.selected = std::max(0, col_before.selected - 1);
 	if (pressed & platform::BUTTON_DOWN) col_before.selected = std::min(std::max(0, count_before - 1), col_before.selected + 1);
 	// Left / Right: between columns — except on the playback column's
-	// Speed / Sleep timer rows, where they cycle the value instead.
-	const bool adjust = menu_column_ == playback_column() && col_before.selected <= 1;
+	// Speed / Sleep timer / Subtitle sync rows, where they cycle the value instead.
+	const bool adjust = menu_column_ == playback_column() && col_before.selected <= 2;
 	if (adjust) {
 		const int dir = (pressed & platform::BUTTON_RIGHT) ? 1 : (pressed & platform::BUTTON_LEFT) ? -1 : 0;
 		if (dir != 0) {
 			if (col_before.selected == 0) cycle_speed(dir);
-			else cycle_sleep(dir);
+			else if (col_before.selected == 1) cycle_sleep(dir);
+			else cycle_sub_offset(dir);
 		}
 	} else {
 		if (pressed & platform::BUTTON_LEFT) menu_column_ = std::max(0, menu_column_ - 1);
@@ -521,8 +631,11 @@ void PlayerScreen::update_menu(uint32_t pressed) {
 		} else if (menu_column_ == playback_column()) {
 			if (col.selected == 0) cycle_speed(1);
 			else if (col.selected == 1) cycle_sleep(1);
-			else if (col.selected == 2) {
+			else if (col.selected == 2) cycle_sub_offset(1);
+			else if (col.selected == playback_row_next()) {
 				if (const Video *next = next_video()) load_video(*next, "Loading next episode\xE2\x80\xA6");
+			} else if (col.selected == playback_row_skip()) {
+				skip_intro();
 			}
 		}
 	}
@@ -556,9 +669,15 @@ void PlayerScreen::update(double dt, uint32_t pressed) {
 		}
 		if (state == VideoPlayer::PAUSED) show_overlay();
 		if (state == VideoPlayer::ENDED) {
-			const int64_t d = (int64_t)(player_->duration() * 1000);
-			stremio().player_time_changed(d, d);
-			exit();
+			// A series episode ending opens the "Up next" card instead of
+			// leaving at once — unless the sleep timer is "End of episode".
+			if (!sleep_end_of_episode_ && next_video()) {
+				show_up_next();
+			} else {
+				const int64_t d = (int64_t)(player_->duration() * 1000);
+				stremio().player_time_changed(d, d);
+				exit();
+			}
 			return;
 		}
 	}
@@ -586,6 +705,14 @@ void PlayerScreen::update(double dt, uint32_t pressed) {
 			exit();
 			return;
 		}
+	}
+
+	// "Up next" card: the episode is over, so the card owns the input until
+	// Play starts the next episode or Close leaves the player.
+	if (up_next_) {
+		update_up_next(pressed);
+		toast_.update(dt);
+		return;
 	}
 
 	if (menu_open_) {
@@ -652,7 +779,8 @@ void PlayerScreen::draw_subtitles(Renderer &r, float vx, float vy, float vw, flo
 		}
 		text = sub.text;
 	} else if (sub_kind_ == SubtitleOption::ADDON && addon_cues_for_ == sub_id_) {
-		if (const SubtitleCue *cue = cue_at(addon_cues_, player_->position())) text = cue->text;
+		// +offset delays the subtitles: look the cue up at an earlier time.
+		if (const SubtitleCue *cue = cue_at(addon_cues_, player_->position() - sub_offset())) text = cue->text;
 	}
 	if (text.empty()) return;
 	Font &f = fonts_.subtitle;
@@ -735,17 +863,22 @@ void PlayerScreen::draw_menu(Renderer &r) {
 	}
 
 	// Playback: speed, sleep timer (with the time left while it runs),
-	// and the next episode when there is one.
+	// subtitle sync offset, the next episode when there is one, and the
+	// fixed 85 s skip-intro (not detected).
 	char speed_buf[16];
 	snprintf(speed_buf, sizeof(speed_buf), "%gx", SPEEDS[speed_idx_]);
 	std::string sleep_detail;
 	if (sleep_end_of_episode_) sleep_detail = "End of episode";
 	else if (sleep_remaining_ > 0) sleep_detail = format_time(sleep_remaining_) + " left";
 	else sleep_detail = SLEEP_OPTIONS[sleep_idx_].label;
+	char sub_buf[16];
+	snprintf(sub_buf, sizeof(sub_buf), "%+.2fs", sub_offset());
 	std::vector<std::pair<std::string, std::string>> playback;
 	playback.push_back({ "Speed", speed_buf });
 	playback.push_back({ "Sleep timer", sleep_detail });
+	playback.push_back({ "Legenda", sub_buf });
 	if (const Video *next = next_video()) playback.push_back({ "Next episode", MetaItem::video_label(*next) });
+	playback.push_back({ "Pular abertura (+85s)", "fixo \xE2\x80\x94 n\xC3\xA3o detectado" });
 	column(playback_column(), "Playback", menu_col_x(playback_column()), menu_col_w(playback_column()), list_top(),
 			playback, -1);
 
@@ -829,8 +962,9 @@ void PlayerScreen::draw(Renderer &r) {
 		}
 	}
 
-	// Bottom overlay: title, progress, times, hints.
-	if (overlay_ > 0.01f && state != VideoPlayer::FAILED && menu_ < 0.99f) {
+	// Bottom overlay: title, progress, times, hints. Hidden while the
+	// "Up next" card is up (the card owns the screen then).
+	if (overlay_ > 0.01f && state != VideoPlayer::FAILED && menu_ < 0.99f && !up_next_) {
 		r.push(W / 2, H / 2, 1.0f, overlay_ * (1.0f - menu_));
 		r.vertical_fade(0, H - S(330), W, S(330), rgb(0x000000), 0.0f, 0.85f);
 		const float x = 120, right = W - 120;
@@ -852,6 +986,8 @@ void PlayerScreen::draw(Renderer &r) {
 	}
 
 	if (menu_ > 0.01f) draw_menu(r);
+
+	if (up_next_) draw_up_next(r);
 
 	toast_.draw(r, fonts_.body, W / 2, S(40));
 }

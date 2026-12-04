@@ -55,22 +55,23 @@ void end_focus(Renderer &r, float x, float y, float w, float h, float radius, fl
 	r.pop();
 }
 
-void top_bar(Renderer &r, Fonts &fonts, int active, const std::string &profile) {
+void top_bar(Renderer &r, Fonts &fonts, int active, const std::string &profile, bool light) {
 	// Same geometry as Home's interactive top bar: wordmark baseline
 	// S(78), menu baseline S(72), red underline under the active item.
 	static const char *MENU[6] = { "Home", "Search", "My list", "Downloads", "Calendar", "Settings" };
 	fonts.wordmark.set_size(theme::size_wordmark());
 	const float mx0 = S(120);
-	r.text(fonts.wordmark, "STREMIO", mx0, S(78), theme::PRIMARY);
+	r.text(fonts.wordmark, "STREMIO", mx0, S(78), light ? theme::BASE_CONTENT : theme::PRIMARY);
 	float mx = mx0 + fonts.wordmark.measure("STREMIO") + S(48);
 	for (int i = 0; i < 6; i++) {
 		const float w = fonts.card_title.measure(MENU[i]);
 		r.text(fonts.card_title, MENU[i], mx, S(72), theme::BASE_CONTENT);
-		if (i == active) r.rect(mx, S(84), w, S(4), theme::PRIMARY);
+		if (i == active) r.rect(mx, S(84), w, S(4), light ? theme::BASE_CONTENT : theme::PRIMARY);
 		mx += w + S(36);
 	}
 	const float nw = fonts.card_title.measure(profile);
-	r.text(fonts.card_title, profile, 1920 - S(120) - nw, S(72), theme::BASE_CONTENT_MUTED);
+	r.text(fonts.card_title, profile, 1920 - S(120) - nw, S(72),
+			light ? theme::BASE_CONTENT : theme::BASE_CONTENT_MUTED);
 }
 
 float chip_width(Font &font, const std::string &label) {
@@ -153,10 +154,10 @@ float hints_width(Font &font, const std::vector<Hint> &list) {
 	return list.empty() ? 0 : w - hint_gap(font);
 }
 
-void hints(Renderer &r, Font &font, const std::vector<Hint> &list, float x, float baseline) {
+void hints(Renderer &r, Font &font, const std::vector<Hint> &list, float x, float baseline, const Color &fg) {
 	for (const Hint &h : list) {
 		x += kbd(r, font, h.key, x, baseline) + font.size() * 0.5f;
-		x += r.text(font, h.label, x, baseline, theme::BASE_CONTENT_MUTED) + hint_gap(font);
+		x += r.text(font, h.label, x, baseline, fg) + hint_gap(font);
 	}
 }
 

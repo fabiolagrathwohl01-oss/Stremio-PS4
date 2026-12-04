@@ -8,6 +8,7 @@
 #include "downloads_screen.h"
 #include "player_screen.h"
 #include "profiles_screen.h"
+#include "service_screen.h"
 #include "theme.h"
 
 #include <algorithm>
@@ -83,6 +84,7 @@ void HomeScreen::rebuild_rows() {
 	seen_library_rev_ = s.library_rev;
 	seen_board_rev_ = s.board_rev;
 	seen_notifications_rev_ = s.notifications_rev;
+	seen_likes_rev_ = s.likes_rev;
 	const std::string focused_title = focus_row_ >= 0 && focus_row_ < (int)rows_.size() ? rows_[focus_row_].title : "";
 	const int keep_zone = focus_row_; // -3 menu, -2 hero, -1 tab bar, >= 0 a row
 	// The expanded panel must survive a rebuild when its card is still
@@ -126,6 +128,25 @@ void HomeScreen::rebuild_rows() {
 		if (cw.cards.empty()) cw.status = "Nothing to continue yet. Start something in Stremio and it will show up here.";
 	}
 	rows.push_back(cw);
+
+	// "Serviços" (v1.4.6): one tile per streaming service. The row itself
+	// is static, so it never waits on the network; each service's TMDB
+	// provider id is resolved at runtime when its page opens. Only with
+	// a TMDB key, like the other TMDB rows.
+	if (s.tmdb_has_key()) {
+		CardRow services;
+		services.kind = CardRow::POSTER;
+		services.title = "Serviços";
+		for (const ServiceDef &def : kServices) {
+			Card c;
+			c.title = def.name;
+			c.meta_id = std::string("service:") + def.slug;
+			c.service_tile = true;
+			c.service_color = def.color_hex;
+			services.cards.push_back(c);
+		}
+		rows.push_back(services);
+	}
 
 	if (!s.addons_error().empty()) {
 		CardRow err;
@@ -206,6 +227,8 @@ void HomeScreen::rebuild_rows() {
 	// answers with the same details_gen_ guard as the details above).
 	fetch_week_row();
 	fetch_because_row();
+	fetch_rotten_rows(); // v1.4.6: Rotten Tomatoes rows (same guard)
+	fetch_chosen_row();
 
 	carry_over(rows, rows_);
 	rows_.swap(rows);
@@ -416,6 +439,148 @@ void HomeScreen::fetch_because_recs(const std::shared_ptr<BecauseFetch> &state) 
 	}
 }
 
+// "Escolhido para você": TMDB recommendations for the titles the user
+// liked with the expanded card's Curtir button (up to 6 liked titles,
+// first 3 resolved, up to 6 recommendations each, merged and deduped).
+// The recommendations are TMDB's own genre/similarity picks for those
+// titles — no invented picks. Disliked and hidden titles are excluded,
+// as are the liked titles themselves. No liked titles (or nothing
+// resolves): no row, no placeholder.
+void HomeScreen::fetch_chosen_row() {
+	if (!stremio().tmdb_has_key()) return;
+	const std::vector<std::pair<std::string, std::string>> liked = stremio().liked_titles();
+	if (liked.empty()) return;
+	const int gen = details_gen_;
+	auto state = std::make_shared<BecauseFetch>();
+	state->gen = gen;
+	std::weak_ptr<int> alive = alive_;
+	// First pass: direct TMDB ids, and count the tt-ids to resolve — the
+	// count is set before any fetch fires, so a synchronous answer can't
+	// start the recommendations with only part of the round resolved.
+	const size_t try_n = std::min<size_t>(liked.size(), 6);
+	for (size_t i = 0; i < try_n; i++) {
+		const std::string &id = liked[i].first;
+		const std::string norm_type = liked[i].second == "tv" ? "series" : liked[i].second;
+		const std::string tmdb_type = norm_type == "series" ? "tv" : "movie";
+		if (id.rfind("tmdb:", 0) == 0) {
+			const int tmdb_id = atoi(id.c_str() + 5);
+			if (tmdb_id > 0) state->resolved[(int)i] = { tmdb_type, tmdb_id };
+		} else if (id.rfind("tt", 0) == 0) {
+			state->pending_resolve++;
+		}
+	}
+	// Second pass: resolve the tt-ids.
+	for (size_t i = 0; i < try_n; i++) {
+		const std::string &id = liked[i].first;
+		if (id.rfind("tmdb:", 0) == 0 || id.rfind("tt", 0) != 0) continue;
+		const std::string norm_type = liked[i].second == "tv" ? "series" : liked[i].second;
+		const std::string tmdb_type = norm_type == "series" ? "tv" : "movie";
+		tmdb().fetch_tmdb_id(norm_type, id, [this, alive, state, i, tmdb_type](bool ok, int tmdb_id,
+				const std::string &) {
+			if (alive.expired() || state->gen != details_gen_) return;
+			if (ok && tmdb_id > 0) state->resolved[(int)i] = { tmdb_type, tmdb_id };
+			if (--state->pending_resolve == 0) fetch_chosen_recs(state);
+		});
+	}
+	if (state->pending_resolve == 0) fetch_chosen_recs(state);
+}
+
+void HomeScreen::fetch_chosen_recs(const std::shared_ptr<BecauseFetch> &state) {
+	if (state->gen != details_gen_) return;
+	// First 3 resolved liked titles, in liked order.
+	std::vector<std::pair<std::string, int>> targets;
+	for (const auto &kv : state->resolved) {
+		if (targets.size() >= 3) break;
+		targets.push_back(kv.second);
+	}
+	if (targets.empty()) return; // nothing resolved: no row
+	std::weak_ptr<int> alive = alive_;
+	state->pending_recs = (int)targets.size();
+	for (const auto &t : targets) {
+		const std::string path = t.first + "/" + std::to_string(t.second) + "/recommendations";
+		tmdb().fetch_list(path, "", [this, alive, state, t](bool ok, const std::vector<TmdbItem> &items,
+				const std::string &) {
+			if (alive.expired() || state->gen != details_gen_) return;
+			if (ok) {
+				int added = 0;
+				for (const TmdbItem &it : items) {
+					if (added >= 6) break;
+					TmdbItem item = it;
+					if (item.type.empty()) item.type = t.first == "tv" ? "series" : "movie";
+					Card c = Card::from_meta(tmdb().to_meta(item));
+					if (stremio().is_hidden(c.meta_id)) continue;
+					if (stremio().is_disliked(c.meta_id)) continue;
+					if (stremio().is_liked(c.meta_id)) continue; // the liked title itself
+					if (stremio().is_kids_profile()) {
+						const std::string g = lowercased(c.genres);
+						if (g.find("terror") != std::string::npos || g.find("horror") != std::string::npos) continue;
+					}
+					bool dup = false;
+					for (const Card &d : state->cards) {
+						if (d.meta_id == c.meta_id) {
+							dup = true;
+							break;
+						}
+					}
+					if (dup) continue;
+					state->cards.push_back(c);
+					added++;
+				}
+			}
+			if (--state->pending_recs > 0) return;
+			if (state->cards.empty()) return;
+			CardRow row;
+			row.kind = CardRow::POSTER;
+			row.title = "Escolhido para você";
+			row.cards = state->cards;
+			insert_async_row(row, "Porque você assistiu", false);
+		});
+	}
+}
+
+// "Rotten Tomatoes: Populares" + "Certified Fresh" (v1.4.6): the RT
+// browse lists matched to TMDB titles, so the posters open exactly
+// like the other TMDB rows. The scores ride on the cards (rt_critics /
+// rt_audience / rt_certified) and are drawn as pills on the posters; a
+// title the RT response scored nothing for shows no pill. No TMDB key
+// or a failed fetch: no rows, no error row.
+void HomeScreen::fetch_rotten_rows() {
+	if (!stremio().tmdb_has_key()) return;
+	const int gen = details_gen_;
+	std::weak_ptr<int> alive = alive_;
+	rotten().fetch_rows([this, alive, gen](bool ok, const std::vector<RottenTitle> &popular,
+			const std::vector<RottenTitle> &certified, const std::string &) {
+		if (alive.expired() || !ok || gen != details_gen_) return;
+		auto build = [this](const std::vector<RottenTitle> &titles) {
+			CardRow row;
+			row.kind = CardRow::POSTER;
+			for (const RottenTitle &t : titles) {
+				Card c = Card::from_meta(tmdb().to_meta(t.tmdb));
+				c.rt_critics = t.scores.critics;
+				c.rt_audience = t.scores.audience;
+				c.rt_certified = t.scores.certified;
+				if (stremio().is_hidden(c.meta_id)) continue;
+				if (stremio().is_kids_profile()) {
+					const std::string g = lowercased(c.genres);
+					if (g.find("terror") != std::string::npos || g.find("horror") != std::string::npos) continue;
+				}
+				row.cards.push_back(c);
+			}
+			return row;
+		};
+		CardRow pop = build(popular);
+		if (!pop.cards.empty()) {
+			pop.title = "Rotten Tomatoes: Populares";
+			insert_async_row(pop, "Porque você assistiu", false);
+		}
+		CardRow cf = build(certified);
+		if (!cf.cards.empty()) {
+			cf.title = "Certified Fresh";
+			insert_async_row(cf, "Rotten Tomatoes: Populares", false);
+		}
+	});
+}
+
 void HomeScreen::insert_async_row(const CardRow &row, const std::string &anchor, bool first_if_no_anchor) {
 	for (size_t i = 0; i < rows_.size(); i++) {
 		if (rows_[i].title == row.title) {
@@ -460,6 +625,8 @@ ExpandedCard HomeScreen::expanded_info() const {
 	const Card &c = rows_[focus_row_].cards[rows_[focus_row_].selected];
 	e.watched = stremio().is_watched(c.meta_id);
 	e.in_library = stremio().in_library(c.meta_id);
+	e.liked = stremio().is_liked(c.meta_id);
+	e.disliked = stremio().is_disliked(c.meta_id);
 	const auto it = details_cache_.find(c.tmdb_id);
 	if (it != details_cache_.end()) {
 		e.genres = it->second.genres;
@@ -528,6 +695,19 @@ void HomeScreen::activate_expanded_action() {
 			break;
 		case 5: play_card_trailer(c); break; // Trailer (TMDB/YouTube)
 		case 6: open_details(c, fonts_, navigator_); break; // "…" More
+		case 7: { // Curtir: toggles the like (clears a dislike); the
+			// "Escolhido para você" row appears on the next rebuild
+			// (likes_rev), with the panel kept open on this card.
+			s.toggle_like(c.meta_id, c.type);
+			bar_.show_toast(s.is_liked(c.meta_id) ? "Curtido" : "Curtida removida");
+			break;
+		}
+		case 8: { // Não curtir: toggles the dislike (clears a like);
+			// disliked titles never appear in "Escolhido para você".
+			s.toggle_dislike(c.meta_id, c.type);
+			bar_.show_toast(s.is_disliked(c.meta_id) ? "Não curti" : "Avaliação removida");
+			break;
+		}
 		default: break;
 	}
 }
@@ -636,9 +816,9 @@ void HomeScreen::move(int dx, int dy) {
 	CardRow &row = rows_[focus_row_];
 	if (dx != 0) {
 		if (expanded_open_) {
-			// The panel owns Left/Right: walk its seven action buttons,
+			// The panel owns Left/Right: walk its nine action buttons,
 			// clamped at the ends (never changes cards while open).
-			expanded_action_ = std::clamp(expanded_action_ + dx, 0, 6);
+			expanded_action_ = std::clamp(expanded_action_ + dx, 0, 8);
 			return;
 		}
 		row.selected = std::clamp(row.selected + dx, 0, (int)row.cards.size() - 1);
@@ -814,7 +994,8 @@ void HomeScreen::pick_wtw_from(const std::vector<Card> &pool) {
 
 void HomeScreen::update(double dt, uint32_t pressed) {
 	Stremio &s = stremio();
-	if (s.library_rev != seen_library_rev_ || s.board_rev != seen_board_rev_ || s.notifications_rev != seen_notifications_rev_) {
+	if (s.library_rev != seen_library_rev_ || s.board_rev != seen_board_rev_ || s.notifications_rev != seen_notifications_rev_ ||
+			s.likes_rev != seen_likes_rev_) {
 		rebuild_rows();
 	}
 
@@ -928,7 +1109,16 @@ void HomeScreen::update(double dt, uint32_t pressed) {
 				const CardRow &row = rows_[focus_row_];
 				if (!row.cards.empty()) {
 					if (row.kind == CardRow::POSTER) {
-						if (!expanded_open_) {
+						if (row.title == "Serviços") {
+							// A service tile opens its service page —
+							// never the expanded panel (the panel is
+							// only for title posters).
+							const Card svc = row.cards[row.selected];
+							const std::string slug = svc.meta_id.rfind("service:", 0) == 0
+									? svc.meta_id.substr(8)
+									: "";
+							navigator_.push(std::unique_ptr<Screen>(new ServiceScreen(fonts_, navigator_, slug)));
+						} else if (!expanded_open_) {
 							// Open the panel: only X on the focused poster
 							// (its "…" corner button) opens it — focus
 							// alone never does. With a card open delay

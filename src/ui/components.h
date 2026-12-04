@@ -48,8 +48,10 @@ void progress(Renderer &r, float x, float y, float w, float h, float value, floa
 // version for screens whose top bar isn't focusable (Search, Library,
 // Discover, Settings); Home draws its own interactive one. `active` is
 // the menu index (0 Home, 1 Search, 2 My list, 3 Downloads, 4 Calendar,
-// 5 Settings), or -1 for no active item.
-void top_bar(Renderer &r, Fonts &fonts, int active, const std::string &profile);
+// 5 Settings), or -1 for no active item. `light` draws the wordmark,
+// the active underline and the profile name in white instead of red /
+// muted — for pages whose background is already a brand colour.
+void top_bar(Renderer &r, Fonts &fonts, int active, const std::string &profile, bool light = false);
 
 // A dot marking the item in use (the playing track, the current episode).
 void status(Renderer &r, float cx, float cy, const Color &c = theme::ACCENT);
@@ -63,7 +65,9 @@ struct Hint {
 };
 float hints_width(Font &font, const std::vector<Hint> &hints);
 // Draws the hints from x (left edge) with the text baseline at `baseline`.
-void hints(Renderer &r, Font &font, const std::vector<Hint> &hints, float x, float baseline);
+// `fg` is the label colour (muted by default).
+void hints(Renderer &r, Font &font, const std::vector<Hint> &hints, float x, float baseline,
+		const Color &fg = theme::BASE_CONTENT_MUTED);
 // A single key cap, e.g. the L1 / R1 marks around the tab bar. Returns its width.
 float kbd_width(Font &font, const std::string &key);
 float kbd(Renderer &r, Font &font, const std::string &key, float x, float baseline);

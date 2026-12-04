@@ -96,6 +96,32 @@ void draw_rating_pill(Renderer &r, Fonts &fonts, const Card &c, float x, float y
 	r.text(fonts.small, " " + std::string(buf), tx, baseline, theme::BASE_CONTENT);
 }
 
+// Rotten Tomatoes pills (v1.4.6), stacked top-left under the rating
+// pill: "RT 92%" (Tomatometer, red "RT" — the tomato glyph U+1F345 is
+// not in the UI fonts, so plain text), "Popcorn 95%" (Popcornmeter),
+// and a gold "Certified Fresh" pill when RT marks the title Certified
+// Fresh. A pill is drawn only when the live RT response carried that
+// score — no score, no pill, never a placeholder.
+void draw_rt_pills(Renderer &r, Fonts &fonts, const Card &c, float x, float y) {
+	if (c.rt_critics < 0 && c.rt_audience < 0 && !c.rt_certified) return;
+	const float pad = fonts.small.size() * 0.6f;
+	const float h = ui::badge_height(fonts.small);
+	float py = y;
+	auto pill = [&](const std::string &label, const std::string &value, const Color &label_color) {
+		const std::string text = value.empty() ? label : label + " " + value;
+		const float w = fonts.small.measure(text) + 2 * pad;
+		r.rounded_rect(x, py, w, h, theme::radius_selector(), rgb(0x000000));
+		const float baseline = py + h / 2 + fonts.small.size() * 0.36f;
+		float tx = x + pad;
+		tx += r.text(fonts.small, label, tx, baseline, label_color);
+		if (!value.empty()) r.text(fonts.small, " " + value, tx, baseline, theme::BASE_CONTENT);
+		py += h + S(8);
+	};
+	if (c.rt_critics >= 0) pill("RT", std::to_string(c.rt_critics) + "%", theme::PRIMARY);
+	if (c.rt_audience >= 0) pill("Popcorn", std::to_string(c.rt_audience) + "%", theme::BASE_CONTENT_MUTED);
+	if (c.rt_certified) pill("Certified Fresh", "", theme::WARNING);
+}
+
 } // namespace
 
 // "IMDb 9.0  2025– · 53 min": rating (source in yellow), year, runtime.
@@ -118,10 +144,11 @@ std::string card_meta_line(const Card &c, int runtime_min) {
 
 // The expanded poster card (Notflix): the focused poster grows wider
 // (same height as the poster), white border, backdrop on top, dark panel
-// below with six circular action buttons (Play, info, + My list, watched,
-// hide, "…" for more), the focused action's label under its circle, then
-// genres and two lines of synopsis. No trailer autoplay: this app has no
-// YouTube trailer player, so the backdrop image stands in for the trailer.
+// below with nine circular action buttons (Play, info, + My list, watched,
+// hide, Trailer, "…" for more, Curtir, Não curtir), the focused action's
+// label under its circle, then genres and two lines of synopsis. No trailer
+// autoplay: this app has no YouTube trailer player, so the backdrop image
+// stands in for the trailer.
 void draw_expanded_poster(Renderer &r, Fonts &fonts, const Card &c, float x, float y, float w, float h,
 		const ExpandedCard &exp) {
 	const float R = theme::radius_field();
@@ -141,22 +168,30 @@ void draw_expanded_poster(Renderer &r, Fonts &fonts, const Card &c, float x, flo
 	const float py = y + art_h;
 	// Circular action buttons: white Play, the rest dark with a thin light
 	// ring (Notflix); Trailer plays the TMDB/YouTube trailer, and the
-	// seventh, "…", sits at the far right and opens the details screen.
-	static const char *GLYPHS[7] = { "\xE2\x96\xB6", "i", "+", "\xE2\x9C\x93", "\xC3\x97", "\xE2\x96\xB6",
-		"\xE2\x80\xA6" };
-	static const char *LABELS[7] = { "Play", "Info", "My list", "Watched", "Hide", "Trailer", "More" };
-	const float d = S(48), gap = S(12), by = py + S(14);
-	for (int i = 0; i < 7; i++) {
-		const float bx = i < 6 ? x + pad + i * (d + gap) : x + w - pad - d;
+	// ninth, "…", sits at the far right and opens the details screen.
+	// Curtir / Não curtir (v1.4.6) are the 8th/9th buttons: ▲/▼ glyphs —
+	// the ▶ triangle already renders in these fonts, while the 👍/👎
+	// emoji do not — with their labels under the circle.
+	static const char *GLYPHS[9] = { "\xE2\x96\xB6", "i", "+", "\xE2\x9C\x93", "\xC3\x97", "\xE2\x96\xB6",
+		"\xE2\x80\xA6", "\xE2\x96\xB2", "\xE2\x96\xBC" };
+	static const char *LABELS[9] = { "Play", "Info", "My list", "Watched", "Hide", "Trailer", "More",
+		"Curtir", "Não curtir" };
+	const float d = S(44), gap = S(8), by = py + S(14);
+	for (int i = 0; i < 9; i++) {
+		// "…" (6) stays at the far right; Curtir / Não curtir (7/8) sit
+		// left-aligned after Trailer, before it.
+		const float bx = i == 6 ? x + w - pad - d : x + pad + i * (d + gap);
 		if (i == exp.action) {
 			r.rounded_rect(bx - S(4), by - S(4), d + S(8), d + S(8), (d + S(8)) / 2, theme::PRIMARY);
 		}
 		const bool play = i == 0;
-		if (!play) {
+		// A set like/dislike shows as a red-filled button.
+		const bool active_vote = (i == 7 && exp.liked) || (i == 8 && exp.disliked);
+		if (!play && !active_vote) {
 			// Thin light ring around the dark button.
 			r.rounded_rect(bx - S(2), by - S(2), d + S(4), d + S(4), (d + S(4)) / 2, theme::BASE_CONTENT_MUTED);
 		}
-		r.rounded_rect(bx, by, d, d, d / 2, play ? theme::BASE_CONTENT : theme::BASE_300);
+		r.rounded_rect(bx, by, d, d, d / 2, play ? theme::BASE_CONTENT : active_vote ? theme::PRIMARY : theme::BASE_300);
 		if (i == 1) {
 			// Outline-circle "i", like the hero's "More information" button.
 			const float id = S(26), ix = bx + (d - id) / 2, iy = by + (d - id) / 2;
@@ -177,9 +212,11 @@ void draw_expanded_poster(Renderer &r, Fonts &fonts, const Card &c, float x, flo
 	// one — that metadata lives on the details screen.)
 	float my = by + d + S(26);
 	{
-		const int a = std::clamp(exp.action, 0, 6);
-		const float bx = a < 6 ? x + pad + a * (d + gap) : x + w - pad - d;
-		const std::string label = LABELS[a];
+		const int a = std::clamp(exp.action, 0, 8);
+		const float bx = a == 6 ? x + w - pad - d : x + pad + a * (d + gap);
+		std::string label = LABELS[a];
+		if (a == 7 && exp.liked) label = "Curtiu";
+		if (a == 8 && exp.disliked) label = "Não curti";
 		r.text(fonts.body, label, bx + (d - fonts.body.measure(label)) / 2, my, theme::BASE_CONTENT);
 	}
 	my += S(30);
@@ -219,23 +256,42 @@ void draw_card(Renderer &r, Fonts &fonts, const Card &c, float x, float y, float
 	ui::end_focus(r, x, y, w, h, R, c.focus);
 }
 
-void draw_poster(Renderer &r, Fonts &fonts, const Card &c, float x, float y, float w, float h) {
+void draw_poster(Renderer &r, Fonts &fonts, const Card &c, float x, float y, float w, float h, bool white_ring) {
 	const float R = theme::radius_field();
-	ui::begin_focus(r, x, y, w, h, R, c.focus);
-	// Portrait artwork first; fall back to the landscape images.
-	draw_artwork(r, fonts, c, x, y, w, h, c.poster_images.empty() ? c.images : c.poster_images);
+	const Color ring = white_ring ? theme::BASE_CONTENT : theme::PRIMARY;
+	ui::begin_focus(r, x, y, w, h, R, c.focus, theme::FOCUS_SCALE, ring);
+	if (c.service_tile) {
+		// "Serviços" tile: a solid brand-colour tile with the service name
+		// centred on it (white, up to two lines), no poster artwork.
+		r.rounded_rect(x, y, w, h, R, rgb(c.service_color ? c.service_color : 0x2A2A2A));
+		const std::vector<std::string> lines = fonts.card_title.wrap(c.title, w - S(24), 2);
+		float ty = y + h / 2 - (float)(lines.size() - 1) * S(16) + fonts.card_title.size() * 0.36f;
+		for (const std::string &ln : lines) {
+			r.text(fonts.card_title, ln, x + (w - fonts.card_title.measure(ln)) / 2, ty, theme::BASE_CONTENT);
+			ty += S(32);
+		}
+	} else {
+		// Portrait artwork first; fall back to the landscape images.
+		draw_artwork(r, fonts, c, x, y, w, h, c.poster_images.empty() ? c.images : c.poster_images);
+	}
 	if (c.progress > 0) {
 		const float pad = S(14), bar_h = S(6);
 		r.vertical_fade(x, y + h * 0.75f, w, h * 0.25f, theme::BASE_100, 0.0f, 0.85f);
 		ui::progress(r, x + pad, y + h - pad - bar_h, w - 2 * pad, bar_h, c.progress);
 	}
-	round_artwork(r, c, x, y, w, h, theme::PRIMARY);
+	round_artwork(r, c, x, y, w, h, ring);
 	draw_badge(r, fonts, c, x, y, w);
 	draw_rating_pill(r, fonts, c, x + S(10), y + S(10));
+	// Rotten Tomatoes pills under the rating pill (or at the top when
+	// there is no TMDB rating to sit under).
+	float rt_y = y + S(10);
+	if (c.rating > 0 && !c.rating_source.empty()) rt_y += ui::badge_height(fonts.small) + S(8);
+	draw_rt_pills(r, fonts, c, x + S(10), rt_y);
 	// The "…" button (top-right corner, only on the focused poster): the
 	// only way the expanded more-info panel opens — it never opens on
 	// focus alone any more. Press X on the focused poster to open it.
-	if (c.focus > 0.5f) {
+	// Service tiles never show it: X on a tile opens its service page.
+	if (c.focus > 0.5f && !c.service_tile) {
 		const float d = S(44), bx = x + w - S(12) - d, by = y + S(12);
 		r.rounded_rect(bx - S(2), by - S(2), d + S(4), d + S(4), (d + S(4)) / 2, theme::BASE_CONTENT_MUTED);
 		r.rounded_rect(bx, by, d, d, d / 2, theme::BASE_300);

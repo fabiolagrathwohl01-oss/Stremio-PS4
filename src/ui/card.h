@@ -27,6 +27,16 @@ struct Card {
 	double rating = -1;
 	std::string rating_source, genres, logo;
 	int runtime_min = -1, year = 0;
+	// "Serviços" tile (v1.4.6): a solid brand-colour tile with the service
+	// name, no poster — drawn by draw_poster instead of artwork. The tile
+	// opens its service page, never the expanded panel.
+	bool service_tile = false;
+	uint32_t service_color = 0; // 0xRRGGBB
+	// Rotten Tomatoes scores (v1.4.6): Tomatometer / Popcornmeter % from
+	// the live RT browse response, -1 = the response carried no score
+	// (shown as nothing, never invented); Certified Fresh flag.
+	int rt_critics = -1, rt_audience = -1;
+	bool rt_certified = false;
 	float focus = 0;                 // animated 0..1
 
 	static Card from_meta(const MetaItem &m);
@@ -38,8 +48,10 @@ void draw_card(Renderer &r, Fonts &fonts, const Card &c, float x, float y, float
 // Poster card (Library): portrait artwork with the progress bar and badge on
 // it, and the title and subtitle in poster_caption_h() below it (over the
 // artwork they'd clash with the title printed on most posters).
+// `white_ring` draws the focus ring in white instead of PRIMARY — for
+// posters on a brand-coloured page, where a red ring would vanish.
 inline float poster_caption_h() { return theme::S(84); }
-void draw_poster(Renderer &r, Fonts &fonts, const Card &c, float x, float y, float w, float h);
+void draw_poster(Renderer &r, Fonts &fonts, const Card &c, float x, float y, float w, float h, bool white_ring = false);
 
 // The poster grid of Library and Discover, between the screen margins: 5
 // columns at 100% UI scale (Notflix's ~4.5-large-posters density), fewer
@@ -65,11 +77,12 @@ std::string card_meta_line(const Card &c, int runtime_min);
 // card grows wider and shows its backdrop on top and a dark panel below
 // with circular action buttons. `expanded` carries the selected action
 // (0 Play, 1 Info, 2 + My list, 3 Watched, 4 Hide, 5 Trailer, 6 More "…"
-// = details) and the state the panel shows; "" / -1 fields fall back to
-// the card's own data.
+// = details, 7 Curtir, 8 Não curtir) and the state the panel shows; "" /
+// -1 fields fall back to the card's own data.
 struct ExpandedCard {
 	int action = 0;
 	bool watched = false, in_library = false;
+	bool liked = false, disliked = false; // v1.4.6: Curtir / Não curtir state
 	std::string ends_at; // "8:25 AM", "" = runtime unknown
 	std::string genres;  // "" = the card's own genres
 	int runtime_min = -1; // -1 = the card's own runtime
