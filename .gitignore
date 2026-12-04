@@ -1,9 +1,5 @@
-build/
-build_ps4/
-obj/
-*.pkg
-*.oelf
-*.elf
-*.o
-*.a
-*.log
+# Build outputs
+/build/
+/build_ps4/
+/ffmpeg_ps4/
+/harfbuzz_ps4/

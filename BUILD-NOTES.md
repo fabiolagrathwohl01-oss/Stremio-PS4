@@ -1,4 +1,182 @@
-# Stremio PS4 — Netflix UI + Popcorn catalog (v1.4.5)
+# Stremio PS4 — Netflix UI + Popcorn catalog (v1.6.4)
+
+## v1.6.4 fix — branded Netflix / Prime Video series pages (2026-12-02, PKG built: `build_ps4/stremio-ps4-1.6.4.pkg`, 40,042,496 bytes, sha256 `80999911c4b5af7c9f25285a58d2ba95c3562e97c843219e9219e68d318d97f6`, param.sfo 01.06; binary carries 1.6.4 ×3 in the .oelf, 0 of 1.4.6; feature strings "Serviços", "Netflix", "Prime Video" confirmed in the .oelf)
+
+**NOT changed: the season links that appear then disappear.** The
+user reported the season links appear and then disappear, then
+clarified those links come from the Torrentio addon. Torrentio
+fixes are a closed direction for this project, so no Torrentio
+code, stream loading, manifest handling or torrent playback was
+touched, and the page-scroll fix that had been implemented for the
+details screen was reverted in full (`src/ui/details_screen.{h,cpp}`
+back to the v1.6.4 state — no `page_scroll_` / `pin_lists` /
+`page_max` remains). The details screen is byte-identical in
+behaviour to v1.6.4.
+
+**Feature: branded service pages, narrowed scope** (`src/ui/service_screen.{h,cpp}`,
+`card.{h,cpp}`, `components.{h,cpp}` only). Applies ONLY when the
+service is Netflix or Prime Video AND the Filmes/Séries chip is on
+Séries. Movies on those pages, and Disney+, Max, Globoplay, Apple TV+
+entirely, keep the standard black theme — no change. Brand colours
+are the `kServices` values, used pure: Netflix #E50914, Prime Video
+#00A8E1, with white text throughout (the light blue is the user's
+explicit choice). The poster pipeline was already fully wired
+(`fetch_list` parses `poster_path`, `to_meta` → poster URL →
+`poster_artwork` → `draw_artwork` → `images::first` async load), so
+covers DO load on the service grid — the missing piece was the
+TITLE: `draw_poster` drew no caption even though the grid reserves
+`poster_caption_h()` (S(84)) for it, so service cells showed the
+poster with an empty gap and no title. Branded series pages now draw
+the title (`fonts_.card_title`, ellipsized to `card_w()`, white,
+baseline `y + card_h() + S(32)`) and the `card_meta_line` subtitle
+(`fonts_.small`, white, baseline `y + card_h() + S(60)`) under each
+poster, in the same pass as the poster. The page itself is painted
+the brand colour, the top bar goes light (white wordmark / active
+underline / profile name — new optional `light` param on
+`ui::top_bar`), the poster focus ring goes white (new optional
+`white_ring` param on `draw_poster`), and status/error text and the
+bottom hints go white (new optional fg param on `ui::hints` — the
+label colour was hardcoded muted). All three new params default to
+today's behaviour, so every other caller is unchanged. `kServices`
+colours, provider resolution, the discover fetch and every other
+screen are untouched. The rest of the app stays pure black.
+
+**Verification.** Host syntax check (`g++ -std=c++17 -fsyntax-only
+-Wall -Isrc -I/tmp/stubs -I/usr/include/freetype2`; the `/tmp/stubs`
+Khronos GLES2 headers had vanished with the VM replacement and were
+re-fetched from the official Khronos registries): all 4 changed TUs
+pass with zero errors and zero warnings (`details_screen.cpp`,
+`service_screen.cpp`, `card.cpp`, `components.cpp`), and the 10 other
+UI TUs that include the changed headers pass too (defaults
+unchanged). No source was modified to make a check pass. **Not
+verified on a real PS4** — the pin/scroll behaviour on a series with
+all three extras, and the branded pages' colours/captions, still
+need the user's console run to confirm. Version stays 1.6.4; PKG built in this round (see header).
+
+## v1.6.4 — Version-number bump only (2026-12-02, PKG built)
+
+The user asked to change only the version number (1.4.6 -> 1.6.4). No
+feature code, strings, or other files changed — only `VERSION` (now
+`1.6.4`) and this note. `Makefile.ps4` derives param.sfo from `VERSION`,
+so the package reports 01.06 and the binary carries 1.6.4. The VM had
+been replaced again, so the toolchain was reinstalled first (OpenOrbis
+v0.5.4 tarball sha256 verified `3c7cd5bb…`, libssl1.1 deb sha256
+verified, clang-18 symlinks recreated; FFmpeg/HarfBuzz survived inside
+the repo). `make -f Makefile.ps4 -j1` exit 0. PKG
+`build_ps4/stremio-ps4-1.6.4.pkg`, 40,042,496 bytes, sha256
+`16beceffafdb37197a26d08002d72f2a5671364fa7b39e66578504ead2ebbf10`,
+param.sfo VERSION 01.06, binary carries 1.6.4 (3 occurrences in the
+.oelf, 0 of 1.4.6). **Not verified on a real PS4** — nothing changed
+functionally, so this is the same app as v1.4.6 with a new number.
+
+## v1.4.6 — Stremio+ features port (2026-12-01, PKG built)
+
+The user asked to improve the PKG using the Stremio+ installer
+(`https://raw.githubusercontent.com/reliskdev/Stremio-Plus/main/install.ps1 | iex`)
+as a base. That file is ONLY a Windows installer for the Stremio+
+desktop mod (downloads stremio-plus.tar.gz + Node.js, runs setup) —
+it contains no PS4 code and cannot be dropped into this app. So this
+release ports Stremio+ FEATURES to the PS4 app, it does not reuse its
+code. Stremio+ data sources (read from its repo, MIT): RT browse rows
+via `www.rottentomatoes.com/cnapi/browse/{list}/{filters}` with a
+browser UA; per-title/episode RT scores scraped from RT HTML
+(fragile — NOT ported; TMDB is used for episode ratings instead);
+TMDB watch/providers (JustWatch-powered). Six workstreams, each by a
+separate worker, integrated by the coordinator. No torrent-direction
+work. The "..." panel still opens only on X / the "..." chip.
+
+1. **Rotten Tomatoes rows.** New `src/core/rotten.{h,cpp}`:
+   `RottenClient` fetches `cnapi/browse/movies_at_home/sort:popular`
+   and `.../critics:certified_fresh` (browser UA + `Accept:
+   application/json`), 3 h raw-JSON cache in the data dir
+   (`rotten_popular.json`, `rotten_certified.json`), parses
+   `grid.list[]`, matches up to 15 titles/list to TMDB via new
+   `TmdbClient::search_title` (exact title + year, else year, else
+   first result). Home rows "Rotten Tomatoes: Populares" and
+   "Certified Fresh"; posters show stacked pills `RT 92%`, `Popcorn
+   95%`, gold `Certified Fresh` (tomato 🍅 glyph is not in the UI
+   fonts — plain-text pills). Titles with no score show no pill,
+   never a placeholder. Live-verified 2026-12-01: both endpoints
+   HTTP 200, 30 items each; popular sample "You Can See Everything"
+   97%/95% certified; CF sample "Whalefall" 75%/81%; edge cases
+   handled (no score at all / critics-only). Host harness
+   (`/tmp/rt-harness/`, real code + saved live responses): ALL PASS
+   (popular 14/15 matched, certified 15/15; stale 4 h cache
+   refetches). No TMDB key → rows hidden, like the other TMDB rows.
+2. **Episode ratings grid.** New `TmdbClient::fetch_season_episodes`
+   (`tv/{id}/season/{n}` → per-episode vote_average/vote_count,
+   still_path parsed but not drawn). Details episodes column shows
+   `★ 8.4 (123 votos)` per episode (no rating when 0 votes) and the
+   section title becomes "Episodes · avaliações TMDB" once ratings
+   land; watched ✓ still reads `watched_episodes.txt`. New last row
+   "★ Episódio aleatório ótimo" picks the highest-rated UNWATCHED
+   episode with ≥ 5 votes and plays it via the existing autoplay
+   path; honest toasts when loading or when none qualifies. No RT
+   episode scraping.
+3. **Onde assistir (BR).** New `TmdbClient::fetch_watch_providers(type,
+   tmdb_id, cb)` (`{movie|tv}/{id}/watch/providers`, BR only):
+   details section "Onde assistir (BR)" with "Streaming: …" /
+   "Comprar: …" / "Alugar: …" lines (text names only, no logos) and
+   the attribution line "Dados: JustWatch via TMDB". No BR entry →
+   section hidden. Offline harness (`/tmp/watch-test/`): 14/14 PASS.
+4. **Serviços.** New `src/ui/service_screen.{h,cpp}` + Home row
+   "Serviços" (Netflix, Prime Video, Disney+, Max, Globoplay, Apple
+   TV+ as brand-colour tiles). Provider IDs resolved at runtime from
+   TMDB `/watch/providers/movie` + `/tv` (live-verified: Netflix 8,
+   Prime Video 119, Disney+ 337, Max 1899, Globoplay 307, Apple TV+
+   350; TMDB still calls Max "HBO Max" and Apple TV+ "Apple TV" —
+   matched by TMDB name, displayed with current brands). Service
+   page: Filmes/Séries chips, 5-column poster grid via TMDB discover
+   `with_watch_providers=<id>&watch_region=BR&sort_by=popularity.desc`
+   (TMDB discover has no "this week" window — popularity ranking is
+   the documented approximation). `is_series_path()` now also
+   recognises `discover/tv`. No key → honest on-screen message.
+5. **Curtir / Escolhido para você.** Expanded card gains actions 7
+   (Curtir, ▲) and 8 (Não curtir, ▼) — 9 buttons total, drawn smaller
+   to fit; a set like/dislike fills red. Stored in `likes.txt`
+   (`+<id>\t<type>` / `−<id>\t<type>`, same pattern as
+   watched/hidden). Home row "Escolhido para você" from liked
+   titles' TMDB recommendations (first 3 liked, up to 6 each, same
+   round as "Porque você assistiu"), excluding disliked, hidden and
+   liked titles themselves; hidden when nothing is liked.
+6. **Player upgrades.** (a) Subtitle sync offset in the player menu
+   ("Legenda" row, −2 s…+2 s in 0.25 s steps, session only; applied
+   to add-on SRT/VTT cues and embedded tracks via new
+   `VideoPlayer::set_subtitle_offset` in the FFmpeg backend).
+   (b) "Pular abertura (+85s)" menu button, labelled "fixo — não
+   detectado", seeks +85 s (clamped to duration). (c) "Up next" card
+   on episode end: next episode title + TMDB vote_average when
+   known (resolved via `/find` + `fetch_season`; `TmdbSeason` now
+   carries per-episode ratings), Play/Close; movies and "End of
+   episode" sleep exit as before. No audio-learned skip intro, no
+   seek previews (not portable to PS4).
+
+**Verification.** Combined host syntax check (`g++ -std=c++17
+-fsyntax-only -Wall`): all 8 changed TUs pass with zero errors and
+zero warnings (`tmdb.cpp`, `rotten.cpp`, `stremio.cpp`, `card.cpp`,
+`home_screen.cpp`, `details_screen.cpp`, `player_screen.cpp`,
+`service_screen.cpp`). `video_ffmpeg.cpp` is not host-checkable
+(needs libavcodec/SDL2/orbis headers); its 3-line change mirrors
+the existing `set_speed`/`std::atomic<double>` pattern and is
+confirmed by the PS4 toolchain build below. **PKG built
+2026-12-02:** the VM had been replaced, so the toolchain was
+reinstalled first (OpenOrbis v0.5.4 tarball sha256 verified
+`3c7cd5bb…`, libssl1.1 deb sha256 verified, clang-18 symlinks
+recreated; FFmpeg/HarfBuzz survived inside the repo).
+`make -f Makefile.ps4 -j1` exit 0. PKG
+`build_ps4/stremio-ps4-1.4.6.pkg`, 40,042,496 bytes, sha256
+`f4a47997681df09d5933cdbe4400d248f629757419b434c2ca8c14f55752a78c`,
+param.sfo VERSION 01.04 (major.minor only; binary carries 1.4.6,
+22 occurrences in the .oelf, 0 of 1.4.5). Feature strings confirmed
+in the binary (grep -a; plain `strings` splits on multi-byte UTF-8,
+so accented labels were checked byte-wise): "Rotten Tomatoes:
+Populares", "Certified Fresh", "Onde assistir (BR)", "Dados:
+JustWatch via TMDB", "Serviços", "Escolhido para você", "Curtir" /
+"Não curtir", "Episódio aleatório ótimo", "Pular abertura (+85s)",
+"Up next", "Legenda". **Not verified on a real PS4** — RT fetch from
+the console network stack, pill rendering, service pages, the like row,
+subtitle offset, the 85 s skip and the Up next card all still need
+the user's console run to confirm.
 
 Fork of [Navinas3460/Stremio-PS4](https://github.com/Navinas3460/Stremio-PS4)
 v1.1.0, GPL-3.0. **No TorrServer in this build** — removed at the user's

@@ -47,6 +47,7 @@ add_executable(stremio_ps4
     src/core/subtitles.cpp
     src/core/tmdb.cpp
     src/core/downloads.cpp
+    src/core/rotten.cpp
     src/net/http.cpp
     src/net/http_curl.cpp
     src/net/images.cpp
@@ -70,6 +71,7 @@ add_executable(stremio_ps4
     src/ui/placeholder_screen.cpp
     src/ui/downloads_screen.cpp
     src/ui/calendar_screen.cpp
+    src/ui/service_screen.cpp
     src/video/video_ffmpeg.cpp
     src/video/video_player.cpp
 )
