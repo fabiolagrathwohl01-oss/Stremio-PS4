@@ -391,9 +391,12 @@ public:
 		if (id >= 0) seek(position());
 	}
 
+	void set_subtitle_offset(double seconds) override { sub_offset_ = std::clamp(seconds, -2.0, 2.0); }
+
 	bool current_subtitle(Subtitle &out) override {
 		if (sub_sel_ < 0) return false;
-		const double t = position();
+		// +offset delays the subtitles: look the cue up at an earlier time.
+		const double t = position() - sub_offset_.load();
 		threads::Lock lock(mutex_);
 		while (!cues_.empty() && cues_.front().end < t - 2) cues_.pop_front();
 		const Cue *now = nullptr;
@@ -988,6 +991,8 @@ private:
 	std::atomic<bool> wall_running_{ false };
 	// Playback speed (set_speed): scales the clock; see set_speed().
 	std::atomic<double> speed_rate_{ 1.0 };
+	// Subtitle sync offset (set_subtitle_offset): + = subtitles shown later.
+	std::atomic<double> sub_offset_{ 0 };
 	std::vector<int16_t> rate_buf_; // decode thread only: speed-converted audio
 	// Timing stats.
 	double upload_time_ = 0;

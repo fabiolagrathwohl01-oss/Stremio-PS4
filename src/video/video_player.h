@@ -62,6 +62,9 @@ public:
 	virtual void set_audio_track(int) {}
 	virtual std::vector<Track> subtitle_tracks() const { return {}; }
 	virtual void set_subtitle_track(int) {} // -1 = off
+	// Subtitle sync offset in seconds (+ = subtitles shown later).
+	// Backends without support keep the default no-op.
+	virtual void set_subtitle_offset(double) {}
 	// The embedded subtitle to show now (main thread). False if none.
 	virtual bool current_subtitle(Subtitle &) { return false; }
 	// What the input is doing while the player waits (torrent peers and
