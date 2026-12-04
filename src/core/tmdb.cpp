@@ -2,6 +2,7 @@
 
 #include "../net/http.h"
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -53,7 +54,37 @@ TmdbItem item_from_json(const Json &j, const std::string &type) {
 
 bool is_series_path(const std::string &path) {
 	return path.find("/tv/") != std::string::npos || path.rfind("trending/tv", 0) == 0 ||
-			path.rfind("tv/", 0) == 0;
+			path.rfind("tv/", 0) == 0 || path.rfind("discover/tv", 0) == 0;
+}
+
+// Percent-encodes a query value (TMDB search): unreserved characters
+// pass through, everything else becomes %XX (UTF-8 bytes as-is).
+std::string url_encode(const std::string &s) {
+	static const char HEX[] = "0123456789ABCDEF";
+	std::string out;
+	for (unsigned char c : s) {
+		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+				c == '.' || c == '~') {
+			out += (char)c;
+		} else {
+			out += '%';
+			out += HEX[c >> 4];
+			out += HEX[c & 0xF];
+		}
+	}
+	return out;
+}
+
+std::string lower_ascii(std::string s) {
+	for (char &ch : s) ch = (char)tolower((unsigned char)ch);
+	return s;
+}
+
+// Release year of a TMDB search result ("2026-11-24" -> 2026, "" -> 0).
+int result_year(const TmdbItem &item) {
+	return item.release_date.size() >= 4 && std::isdigit((unsigned char)item.release_date[0])
+			? atoi(item.release_date.c_str())
+			: 0;
 }
 
 } // namespace
@@ -99,6 +130,53 @@ void TmdbClient::fetch_list(const std::string &path, const std::string &extra_qu
 			parse_on_worker);
 }
 
+void TmdbClient::search_title(const std::string &title, const std::string &type, int year, SearchCallback cb) {
+	if (!has_key()) return cb(false, {}, "no TMDB API key");
+	if (title.empty()) return cb(true, {}, "");
+	const std::string path = type == "series" ? "search/tv" : "search/movie";
+	const std::string item_type = type == "series" ? "series" : "movie";
+	http::get(url(path, "query=" + url_encode(title)),
+			[cb, title, year, item_type](http::Response &res) {
+				if (!res.error.empty()) return cb(false, {}, res.error);
+				auto json = std::static_pointer_cast<Json>(res.payload);
+				if (!json || !json->is_object() || !(*json)["results"].is_array())
+					return cb(false, {}, "unexpected TMDB response (HTTP " + std::to_string(res.status) + ")");
+				// Best match: an exact title (or original title) with a
+				// matching year first, then any title with a matching
+				// year, then TMDB's first (most relevant) result. The
+				// search answers in pt-BR, so the title may be localised
+				// — the original title is checked too, and the year is
+				// the disambiguator when neither matches.
+				const std::string want = lower_ascii(title);
+				TmdbItem best, year_match;
+				bool have_best = false, have_year = false;
+				for (const Json &j : (*json)["results"].elements()) {
+					if (!j.is_object()) continue;
+					TmdbItem item = item_from_json(j, item_type);
+					if (item.id <= 0 || item.title.empty()) continue;
+					const int y = result_year(item);
+					const bool exact = lower_ascii(item.title) == want ||
+							lower_ascii(str(j["original_title"])) == want;
+					if (exact && (year <= 0 || y == 0 || y == year)) {
+						// An exact title wins outright (year checked when both known).
+						return cb(true, item, "");
+					}
+					if (!have_best) {
+						best = item;
+						have_best = true;
+					}
+					if (!have_year && year > 0 && y == year) {
+						year_match = item;
+						have_year = true;
+					}
+				}
+				if (have_year) return cb(true, year_match, "");
+				if (have_best) return cb(true, best, "");
+				cb(true, {}, ""); // TMDB has no match for this title
+			},
+			parse_on_worker);
+}
+
 void TmdbClient::fetch_genres(GenresCallback cb) {
 	if (genres_loaded_) {
 		std::vector<std::pair<int, std::string>> genres(genre_names_.begin(), genre_names_.end());
@@ -117,6 +195,29 @@ void TmdbClient::fetch_genres(GenresCallback cb) {
 				}
 				set_genre_names(genres);
 				cb(true, genres, "");
+			},
+			parse_on_worker);
+}
+
+void TmdbClient::fetch_watch_providers(const std::string &type, ProvidersCallback cb) {
+	if (!has_key()) return cb(false, {}, "no TMDB API key");
+	const std::string path = std::string("watch/providers/") + (type == "series" ? "tv" : "movie");
+	http::get(url(path, "watch_region=BR"),
+			[cb](http::Response &res) {
+				if (!res.error.empty()) return cb(false, {}, res.error);
+				auto json = std::static_pointer_cast<Json>(res.payload);
+				if (!json || !json->is_object() || !(*json)["results"].is_array())
+					return cb(false, {}, "unexpected TMDB response (HTTP " + std::to_string(res.status) + ")");
+				std::vector<WatchProvider> providers;
+				for (const Json &p : (*json)["results"].elements()) {
+					if (!p.is_object() || !p["provider_id"].is_number()) continue;
+					WatchProvider w;
+					w.id = (int)p["provider_id"].as_int(0);
+					w.name = str(p["provider_name"]);
+					w.logo_path = str(p["logo_path"]);
+					providers.push_back(w);
+				}
+				cb(true, providers, "");
 			},
 			parse_on_worker);
 }
@@ -225,8 +326,75 @@ void TmdbClient::fetch_season(int tmdb_id, int season, SeasonCallback cb) {
 				s.overview = str((*json)["overview"]);
 				s.air_date = str((*json)["air_date"]);
 				const Json &eps = (*json)["episodes"];
-				if (eps.is_array()) s.episode_count = (int)eps.elements().size();
+				if (eps.is_array()) {
+					s.episode_count = (int)eps.elements().size();
+					for (const Json &e : eps.elements()) {
+						const int num = (int)e["episode_number"].as_number(0);
+						const double rating = e["vote_average"].as_number(0);
+						if (num > 0 && rating > 0) s.episode_ratings[num] = rating;
+					}
+				}
 				cb(true, s, "");
+			},
+			parse_on_worker);
+}
+
+void TmdbClient::fetch_season_episodes(int tmdb_id, int season, EpisodesCallback cb) {
+	if (!has_key()) return cb(false, {}, "no TMDB API key");
+	const std::string path = "tv/" + std::to_string(tmdb_id) + "/season/" + std::to_string(season);
+	http::get(url(path, ""),
+			[cb](http::Response &res) {
+				if (!res.error.empty()) return cb(false, {}, res.error);
+				auto json = std::static_pointer_cast<Json>(res.payload);
+				if (!json || !json->is_object())
+					return cb(false, {}, "unexpected TMDB response (HTTP " + std::to_string(res.status) + ")");
+				std::vector<TmdbEpisode> episodes;
+				const Json &eps = (*json)["episodes"];
+				if (eps.is_array()) {
+					for (const Json &e : eps.elements()) {
+						if (!e.is_object()) continue;
+						TmdbEpisode ep;
+						ep.episode = (int)e["episode_number"].as_int(0);
+						ep.name = str(e["name"]);
+						ep.overview = str(e["overview"]);
+						ep.vote_average = e["vote_average"].as_number(0);
+						ep.vote_count = (int)e["vote_count"].as_int(0);
+						ep.still_path = str(e["still_path"]);
+						episodes.push_back(ep);
+					}
+				}
+				cb(true, episodes, "");
+			},
+			parse_on_worker);
+}
+
+void TmdbClient::fetch_watch_providers(const std::string &type, int tmdb_id, WatchProvidersCallback cb) {
+	if (!has_key()) return cb(false, {}, "no TMDB API key");
+	if (tmdb_id <= 0) return cb(false, {}, "no TMDB id for this title");
+	const std::string path = (type == "series" ? "tv/" : "movie/") + std::to_string(tmdb_id) + "/watch/providers";
+	http::get(url(path, ""),
+			[cb](http::Response &res) {
+				if (!res.error.empty()) return cb(false, {}, res.error);
+				auto json = std::static_pointer_cast<Json>(res.payload);
+				if (!json || !json->is_object() || !(*json)["results"].is_object())
+					return cb(false, {}, "unexpected TMDB response (HTTP " + std::to_string(res.status) + ")");
+				TmdbWatchProviders p;
+				// BR only: any other country in the response is ignored.
+				const Json &br = (*json)["results"]["BR"];
+				if (br.is_object()) {
+					auto collect = [](const Json &arr, std::vector<std::string> &out) {
+						if (!arr.is_array()) return;
+						for (const Json &pr : arr.elements()) {
+							if (!pr.is_object()) continue;
+							const std::string name = str(pr["provider_name"]);
+							if (!name.empty()) out.push_back(name);
+						}
+					};
+					collect(br["flatrate"], p.flatrate);
+					collect(br["buy"], p.buy);
+					collect(br["rent"], p.rent);
+				}
+				cb(true, p, ""); // empty vectors when TMDB has no BR entry
 			},
 			parse_on_worker);
 }

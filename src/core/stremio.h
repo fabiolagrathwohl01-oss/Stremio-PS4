@@ -136,6 +136,21 @@ public:
 	bool is_hidden(const std::string &id) const { return hidden_.count(id) > 0; }
 	void hide_title(const std::string &id);
 
+	// Likes / dislikes (local, v1.4.6): the expanded card's Curtir /
+	// Não curtir buttons. Stored one id per line in likes.txt, with a
+	// leading marker: "+<id>" = liked, "-<id>" = disliked, plus an
+	// optional TAB-separated type ("movie"/"series") so the
+	// "Escolhido para você" row can fetch TMDB recommendations for the
+	// liked titles. Toggling a like clears a dislike and vice versa;
+	// toggling the same one again removes it. Bumps likes_rev.
+	int like_state(const std::string &id) const; // 1 liked, -1 disliked, 0 neither
+	bool is_liked(const std::string &id) const { return like_state(id) == 1; }
+	bool is_disliked(const std::string &id) const { return like_state(id) == -1; }
+	void toggle_like(const std::string &id, const std::string &type);
+	void toggle_dislike(const std::string &id, const std::string &type);
+	// Liked titles only, as (meta id, type) pairs, for the Home row.
+	std::vector<std::pair<std::string, std::string>> liked_titles() const;
+
 	// Reminders (v1.4.5): one per title+date, stored in reminders.txt
 	// (id TAB title TAB date, one line per reminder). toggle adds it
 	// when missing, removes it when already set.
@@ -244,7 +259,8 @@ public:
 	void update(double dt);
 
 	// Bumped whenever the corresponding state changes.
-	int auth_rev = 0, library_rev = 0, board_rev = 0, notifications_rev = 0, search_rev = 0, discover_rev = 0;
+	int auth_rev = 0, library_rev = 0, board_rev = 0, notifications_rev = 0, search_rev = 0, discover_rev = 0,
+			likes_rev = 0;
 
 private:
 	using ApiCallback = std::function<void(bool ok, const Json &result, const std::string &error)>;
@@ -330,6 +346,12 @@ private:
 	std::set<std::string> watched_, hidden_;
 	void load_id_set(const std::string &path, std::set<std::string> &out);
 	void save_id_set(const std::string &path, const std::set<std::string> &set);
+
+	// Likes / dislikes (v1.4.6): id -> (+1 liked / -1 disliked, type),
+	// stored in likes.txt ("+id<TAB>type" / "-id<TAB>type", one per line).
+	std::map<std::string, std::pair<int, std::string>> likes_;
+	void load_likes();
+	void save_likes();
 
 	// Reminders / UI prefs / profile PINs / per-episode watched (v1.4.5).
 	std::map<std::string, Reminder> reminders_; // key = reminder id

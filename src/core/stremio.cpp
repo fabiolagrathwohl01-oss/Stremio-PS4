@@ -44,6 +44,12 @@ std::string hidden_path() {
 	return platform::data_dir() + "hidden.txt";
 }
 
+// Likes / dislikes (v1.4.6): one id per line in likes.txt, "+id" liked,
+// "-id" disliked, with an optional TAB-separated type ("movie"/"series").
+std::string likes_path() {
+	return platform::data_dir() + "likes.txt";
+}
+
 // Reminders / UI prefs / profile PINs / per-episode watched (v1.4.5).
 std::string reminders_path() {
 	return platform::data_dir() + "reminders.txt";
@@ -202,6 +208,7 @@ void Stremio::init() {
 	}
 	load_id_set(watched_path(), watched_);
 	load_id_set(hidden_path(), hidden_);
+	load_likes();
 	// Reminders / UI prefs / profile PINs / per-episode watched (v1.4.5).
 	load_reminders();
 	load_ui_prefs();
@@ -250,6 +257,72 @@ void Stremio::hide_title(const std::string &id) {
 	if (id.empty()) return;
 	hidden_.insert(id);
 	save_id_set(hidden_path(), hidden_);
+}
+
+// --- Likes / dislikes (v1.4.6) ------------------------------------------------
+// likes.txt: "+<id>" liked, "-<id>" disliked, optional TAB type after the
+// id. A line without a marker is read as a like (forward-compatible).
+void Stremio::load_likes() {
+	std::string text;
+	if (!platform::read_file(likes_path(), text)) return;
+	size_t start = 0;
+	while (start < text.size()) {
+		const size_t end = text.find('\n', start);
+		const std::string line = text.substr(start, end == std::string::npos ? end : end - start);
+		if (!line.empty()) {
+			int state = 1;
+			std::string rest = line;
+			if (rest[0] == '+') rest.erase(0, 1);
+			else if (rest[0] == '-') {
+				state = -1;
+				rest.erase(0, 1);
+			}
+			const std::vector<std::string> f = split_tabs(rest);
+			if (!f.empty() && !f[0].empty()) likes_[f[0]] = { state, f.size() > 1 ? f[1] : "" };
+		}
+		if (end == std::string::npos) break;
+		start = end + 1;
+	}
+}
+
+void Stremio::save_likes() {
+	std::string text;
+	for (const auto &kv : likes_) {
+		text += kv.second.first > 0 ? "+" : "-";
+		text += kv.first;
+		if (!kv.second.second.empty()) text += "\t" + kv.second.second;
+		text += "\n";
+	}
+	platform::write_file(likes_path(), text);
+}
+
+int Stremio::like_state(const std::string &id) const {
+	const auto it = likes_.find(id);
+	return it == likes_.end() ? 0 : it->second.first;
+}
+
+void Stremio::toggle_like(const std::string &id, const std::string &type) {
+	if (id.empty()) return;
+	if (like_state(id) == 1) likes_.erase(id); // liked -> remove the like
+	else likes_[id] = { 1, type };             // disliked / neither -> like (clears a dislike)
+	save_likes();
+	likes_rev++;
+}
+
+void Stremio::toggle_dislike(const std::string &id, const std::string &type) {
+	if (id.empty()) return;
+	if (like_state(id) == -1) likes_.erase(id); // disliked -> remove the dislike
+	else likes_[id] = { -1, type };            // liked / neither -> dislike (clears a like)
+	save_likes();
+	likes_rev++;
+}
+
+std::vector<std::pair<std::string, std::string>> Stremio::liked_titles() const {
+	std::vector<std::pair<std::string, std::string>> out;
+	for (const auto &kv : likes_) {
+		if (kv.second.first == 1) out.push_back({ kv.first, kv.second.second });
+	}
+	return out;
 }
 
 // --- Reminders / UI prefs / profile PINs / per-episode watched (v1.4.5) --------
